@@ -50,7 +50,7 @@ enum Dialog {
     UpdateDone { version: String },
     /// A plain message box.
     Info { title: String, text: String },
-    Preferences { w: u32, h: u32, bg: u8, skin: Skin, keys: crate::tools::KeyBindings, attached: bool, check_updates: bool, checker: [[u8; 3]; 2] },
+    Preferences { w: u32, h: u32, bg: u8, skin: Skin, keys: crate::tools::KeyBindings, attached: bool, check_updates: bool, checker: [[u8; 3]; 2], text_editable: bool, history_by_memory: bool, history_steps: usize, history_gb: f64, history_used: u64, paste_fit: ops::PasteFit },
     /// Clipboard image: paste into the current image or open as a new one.
     PasteChoice { w: u32, h: u32, data: Arc<Vec<u8>>, fit: ops::PasteFit },
     /// Files dropped onto the window while an image is open.
@@ -170,6 +170,29 @@ struct Prefs {
     /// Height of the layer list and width of the Paint.NET Layers window.
     layers_h: f32,
     layers_w: f32,
+    /// Text tool: false = text is painted into the layer, true = each text
+    /// gets its own layer and can be edited again later.
+    text_editable: bool,
+    /// Undo history limit: by memory (MiB) or by number of steps.
+    history_by_memory: bool,
+    history_steps: usize,
+    history_mem_mb: u64,
+    /// What to do when a pasted picture is larger than the canvas.
+    paste_fit: ops::PasteFit,
+}
+
+/// Installed RAM in MiB (Linux /proc/meminfo; 16 GiB if unknown).
+fn total_ram_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| t.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .map_or(16 * 1024, |kb| kb / 1024)
+}
+
+impl Prefs {
+    fn history_limit(&self) -> crate::document::HistoryLimit {
+        if self.history_by_memory { crate::document::HistoryLimit::Memory(self.history_mem_mb << 20) } else { crate::document::HistoryLimit::Steps(self.history_steps) }
+    }
 }
 
 pub const DEFAULT_CHECKER: [[u8; 3]; 2] = [[255, 255, 255], [204, 204, 204]];
@@ -205,7 +228,7 @@ impl Prefs {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/patina/prefs"))
     }
     fn load() -> Prefs {
-        let mut p = Prefs { w: 800, h: 600, bg: 0, keys: Default::default(), windows_attached: false, check_updates: true, checker: DEFAULT_CHECKER, layers_h: 160.0, layers_w: 340.0 };
+        let mut p = Prefs { w: 800, h: 600, bg: 0, keys: Default::default(), windows_attached: false, check_updates: true, checker: DEFAULT_CHECKER, layers_h: 160.0, layers_w: 340.0, text_editable: false, history_by_memory: true, history_steps: 200, history_mem_mb: total_ram_mb() / 4, paste_fit: ops::PasteFit::Expand };
         let text = Self::path().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -219,6 +242,11 @@ impl Prefs {
                 "checker_light" => p.checker[0] = parse_hex_rgb(v).unwrap_or(p.checker[0]),
                 "checker_dark" => p.checker[1] = parse_hex_rgb(v).unwrap_or(p.checker[1]),
                 "layers_height" => p.layers_h = v.parse().unwrap_or(p.layers_h).clamp(40.0, 4000.0),
+                "text_mode" => p.text_editable = v == "editable",
+                "history_limit" => p.history_by_memory = v != "steps",
+                "history_steps" => p.history_steps = v.parse().unwrap_or(p.history_steps).clamp(1, 100_000),
+                "history_memory_mb" => p.history_mem_mb = v.parse().unwrap_or(p.history_mem_mb).max(64),
+                "paste_large" => p.paste_fit = ops::PasteFit::from_id(v).unwrap_or(p.paste_fit),
                 "layers_width" => p.layers_w = v.parse().unwrap_or(p.layers_w).clamp(340.0, 4000.0),
                 k => {
                     for (id, _, slot) in p.keys.entries() {
@@ -232,6 +260,7 @@ impl Prefs {
             }
         }
         set_checker(p.checker);
+        crate::document::set_history_limit(p.history_limit());
         p
     }
     fn save(self) {
@@ -241,6 +270,9 @@ impl Prefs {
                 "canvas_width={}\ncanvas_height={}\ncanvas_background={}\nwindows_attached={}\ncheck_updates={}\nlayers_height={}\nlayers_width={}\n",
                 self.w, self.h, self.bg, self.windows_attached as u8, self.check_updates as u8, self.layers_h.round(), self.layers_w.round()
             );
+            text.push_str(if self.text_editable { "text_mode=editable\n" } else { "text_mode=rasterized\n" });
+            text.push_str(&format!("paste_large={}\n", self.paste_fit.id()));
+            text.push_str(&format!("history_limit={}\nhistory_steps={}\nhistory_memory_mb={}\n", if self.history_by_memory { "memory" } else { "steps" }, self.history_steps, self.history_mem_mb));
             for (k, [r, g, b]) in [("checker_light", self.checker[0]), ("checker_dark", self.checker[1])] {
                 text.push_str(&format!("{k}={r:02x}{g:02x}{b:02x}\n"));
             }
@@ -311,6 +343,7 @@ fn default_palette() -> Vec<[u8; 4]> {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        install_bold_font(&cc.egui_ctx);
         let mut gpu_slots = 0;
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             let res = GpuResources::new(&rs.device, rs.target_format);
@@ -362,6 +395,7 @@ impl App {
             script: std::env::var("PINTA_SCRIPT").ok().and_then(|p| crate::script::Script::load(&p)),
         };
         app.tools.keys = app.prefs.keys;
+        app.tools.text_editable = app.prefs.text_editable;
         app.skip_version = cc.storage.and_then(|st| st.get_string("skip_version")).unwrap_or_default();
         if app.prefs.check_updates && app.script.is_none() {
             app.update_rx = Some(crate::update::check_async());
@@ -629,7 +663,7 @@ impl App {
     /// Expand when the pasted image is bigger than the canvas, else keep.
     fn default_fit(&self, w: u32, h: u32) -> ops::PasteFit {
         match self.docs.get(self.active) {
-            Some(d) if w > d.state.width || h > d.state.height => ops::PasteFit::Expand,
+            Some(d) if w > d.state.width || h > d.state.height => self.prefs.paste_fit,
             _ => ops::PasteFit::Keep,
         }
     }
@@ -843,6 +877,12 @@ impl App {
         }
         if typing || self.busy() {
             return;
+        }
+        if self.tools.persp.is_some() && sc(Modifiers::NONE, Key::Enter) {
+            let tools = &mut self.tools;
+            if let Some(d) = self.docs.get_mut(self.active) {
+                tools.apply_perspective(d);
+            }
         }
         // Line/Curve editing: Enter confirms, Delete removes the selected point
         if self.tools.line_editing() {
@@ -1209,7 +1249,7 @@ impl App {
                 ui.separator();
                 if ui.button("Preferences...").clicked() {
                     let p = self.prefs;
-                    self.dialog = Dialog::Preferences { w: p.w, h: p.h, bg: p.bg, skin: self.skin, keys: p.keys, attached: p.windows_attached, check_updates: p.check_updates, checker: p.checker };
+                    self.dialog = Dialog::Preferences { w: p.w, h: p.h, bg: p.bg, skin: self.skin, keys: p.keys, attached: p.windows_attached, check_updates: p.check_updates, checker: p.checker, text_editable: p.text_editable, history_by_memory: p.history_by_memory, history_steps: p.history_steps, history_gb: p.history_mem_mb as f64 / 1024.0, history_used: self.docs.get(self.active).map_or(0, |d| d.history_bytes()), paste_fit: p.paste_fit };
                 }
             });
             ui.menu_button("View", |ui| {
@@ -1408,6 +1448,9 @@ impl App {
         if ui.button("Flip Vertical").clicked() {
             ops::flip_layer(d, false);
         }
+        if ui.button("Perspective…").on_hover_text("Drag the layer's corners to change its perspective").clicked() {
+            self.tools.start_perspective(d);
+        }
         ui.separator();
         if ui.add_enabled(d.state.current + 1 < d.state.layers.len(), egui::Button::new("Move Layer Up")).clicked() {
             ops::move_layer(d, true);
@@ -1442,6 +1485,27 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        if self.tools.persp.is_some() {
+            ui.horizontal(|ui| {
+                ui.strong("Layer Perspective");
+                ui.separator();
+                ui.label("Drag a corner, or inside to move. Shift mirrors the move on the neighbouring corner.");
+                ui.separator();
+                let tools = &mut self.tools;
+                if let Some(d) = self.docs.get_mut(self.active) {
+                    if ui.add(egui::Button::new("Apply").fill(ui.visuals().selection.bg_fill)).on_hover_text("Enter").clicked() {
+                        tools.apply_perspective(d);
+                    }
+                    if ui.button("Reset").clicked() {
+                        tools.reset_perspective(d);
+                    }
+                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                        tools.cancel(d);
+                    }
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             let t = self.tools.current;
             let tint = ui.visuals().text_color();
@@ -1809,6 +1873,9 @@ impl App {
                             let ir = Rect::from_center_size(rr.center(), sz * s);
                             checker(ui.painter(), ir);
                             ui.painter().image(tex.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            if l.editable_text().is_some() {
+                                ui.label(egui::RichText::new("T").strong()).on_hover_text("Editable text layer. Click its text with the Text tool to change it.");
+                            }
                             ui.label(&l.name);
                             ui.allocate_space(Vec2::new(ui.available_width(), 1.0));
                         })
@@ -1895,6 +1962,13 @@ impl App {
             }
             if ui.button("Properties").on_hover_text("Layer Properties (F4)").clicked() {
                 action = Some((d.state.current, 2));
+            }
+            if ui.selectable_label(self.tools.persp.is_some(), "Perspective").on_hover_text("Drag the layer's corners to change its perspective").clicked() {
+                if self.tools.persp.is_some() {
+                    self.tools.apply_perspective(d);
+                } else {
+                    self.tools.start_perspective(d);
+                }
             }
         });
         let d = &mut self.docs[self.active];
@@ -2282,7 +2356,7 @@ impl App {
                     }
                 });
             }
-            Dialog::Preferences { w, h, bg, skin, keys, attached, check_updates, checker } => {
+            Dialog::Preferences { w, h, bg, skin, keys, attached, check_updates, checker, text_editable, history_by_memory, history_steps, history_gb, history_used, paste_fit } => {
                 egui::Window::new("Preferences").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Foreground).show(ctx, |ui| {
                     ui.strong("Appearance");
                     ui.horizontal(|ui| {
@@ -2335,6 +2409,21 @@ impl App {
                         }
                     });
                     ui.separator();
+                    ui.strong("Text tool");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(text_editable, false, "Rasterized").on_hover_text("Text is painted straight into the current layer and becomes pixels when you finish typing");
+                        ui.radio_value(text_editable, true, "Editable").on_hover_text("Each text gets its own text layer; click it again with the Text tool to change the words, font, size or color");
+                    });
+                    ui.weak(if *text_editable { "Click existing text with the Text tool to edit it. Painting on a text layer turns it into pixels." } else { "Text turns into pixels when you finish typing." });
+                    ui.separator();
+                    ui.strong("Pasting a larger picture");
+                    ui.weak("Preselected option when a pasted or dropped picture is larger than the canvas.");
+                    egui::ComboBox::from_id_salt("pastefit").width(280.0).selected_text(paste_fit.name()).show_ui(ui, |ui| {
+                        for f in ops::PasteFit::ALL {
+                            ui.selectable_value(paste_fit, f, f.name());
+                        }
+                    });
+                    ui.separator();
                     ui.strong("Modifier keys");
                     ui.weak("Hold these while dragging with a tool.");
                     ui.add_space(4.0);
@@ -2353,6 +2442,20 @@ impl App {
                         *keys = Default::default();
                     }
                     ui.separator();
+                    ui.strong("Undo history");
+                    let ram_gb = total_ram_mb() as f64 / 1024.0;
+                    egui::Grid::new("prefhist").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                        ui.radio_value(history_by_memory, true, "Limit by memory").on_hover_text("Drop the oldest undo steps once the history holds this much image data");
+                        ui.add_enabled(*history_by_memory, egui::DragValue::new(history_gb).range(0.25..=ram_gb.max(0.25)).speed(0.05).fixed_decimals(2).suffix(" GB"));
+                        ui.end_row();
+                        ui.radio_value(history_by_memory, false, "Limit by steps").on_hover_text("Keep this many undo steps, however much memory they take");
+                        ui.add_enabled(!*history_by_memory, egui::DragValue::new(history_steps).range(1..=100_000).suffix(" steps"));
+                        ui.end_row();
+                    });
+                    let used = *history_used as f64;
+                    let used = if used >= (1u64 << 30) as f64 { format!("{:.2} GB", used / (1u64 << 30) as f64) } else { format!("{:.0} MB", used / (1u64 << 20) as f64) };
+                    ui.weak(format!("Per open image. This PC has {ram_gb:.1} GB of RAM; the current image's history uses {used}."));
+                    ui.separator();
                     ui.strong("Updates");
                     ui.checkbox(check_updates, "Check for updates when Patina starts");
                     ui.separator();
@@ -2361,7 +2464,7 @@ impl App {
                             close = true;
                         }
                         if ui.add(egui::Button::new("Save").fill(ui.visuals().selection.bg_fill)).clicked() {
-                            let p = Prefs { w: *w, h: *h, bg: *bg, keys: *keys, windows_attached: *attached, check_updates: *check_updates, checker: *checker, ..self.prefs };
+                            let p = Prefs { w: *w, h: *h, bg: *bg, keys: *keys, windows_attached: *attached, check_updates: *check_updates, checker: *checker, text_editable: *text_editable, history_by_memory: *history_by_memory, history_steps: *history_steps, history_mem_mb: ((*history_gb * 1024.0).round() as u64).max(64), paste_fit: *paste_fit, ..self.prefs };
                             let sk = *skin;
                             act = Some(Box::new(move |app: &mut App| {
                                 app.prefs = p;
@@ -2369,6 +2472,11 @@ impl App {
                                 p.save();
                                 app.skin = sk;
                                 app.tools.keys = p.keys;
+                                app.tools.text_editable = p.text_editable;
+                                crate::document::set_history_limit(p.history_limit());
+                                for d in app.docs.iter_mut() {
+                                    d.enforce_history_limit();
+                                }
                             }));
                             close = true;
                         }
@@ -2378,45 +2486,57 @@ impl App {
             Dialog::NewImage { w, h, bg, clip } => {
                 let default = (self.prefs.w, self.prefs.h);
                 egui::Window::new("New Image").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Foreground).show(ctx, |ui| {
-                    if let Some((cw, ch)) = *clip {
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label((*w, *h) == (cw, ch), format!("Copied image ({cw} x {ch})")).on_hover_text("Size of the image on the clipboard").clicked() {
-                                (*w, *h) = (cw, ch);
-                            }
-                            if ui.selectable_label((*w, *h) == default && default != (cw, ch), format!("Default ({} x {})", default.0, default.1)).on_hover_text("Default canvas from Edit > Preferences").clicked() {
-                                (*w, *h) = default;
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                    egui::Grid::new("ni").num_columns(2).show(ui, |ui| {
+                    egui::Grid::new("ni").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        if let Some((cw, ch)) = *clip {
+                            ui.label("Size:");
+                            ui.horizontal(|ui| {
+                                if chip(ui, (*w, *h) == (cw, ch), format!("Copied image ({cw} x {ch})")).on_hover_text("Size of the image on the clipboard").clicked() {
+                                    (*w, *h) = (cw, ch);
+                                }
+                                if chip(ui, (*w, *h) == default && default != (cw, ch), format!("Default ({} x {})", default.0, default.1)).on_hover_text("Default canvas from Edit > Preferences").clicked() {
+                                    (*w, *h) = default;
+                                }
+                            });
+                            ui.end_row();
+                        }
                         ui.label("Width:");
-                        ui.add(egui::DragValue::new(w).range(1..=100_000).suffix(" px"));
+                        ui.add_sized([90.0, 20.0], egui::DragValue::new(w).range(1..=100_000).suffix(" px"));
                         ui.end_row();
                         ui.label("Height:");
-                        ui.add(egui::DragValue::new(h).range(1..=100_000).suffix(" px"));
+                        ui.add_sized([90.0, 20.0], egui::DragValue::new(h).range(1..=100_000).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Presets:");
+                        ui.horizontal(|ui| {
+                            for (n, a, b) in [("640 x 480", 640, 480), ("1920 x 1080", 1920, 1080), ("3840 x 2160", 3840, 2160), ("16K", 16384, 16384)] {
+                                if chip(ui, (*w, *h) == (a, b), n).clicked() {
+                                    (*w, *h) = (a, b);
+                                }
+                            }
+                        });
                         ui.end_row();
                         ui.label("Background:");
                         ui.horizontal(|ui| {
-                            ui.selectable_value(bg, 0, "White");
-                            ui.selectable_value(bg, 1, "Secondary Color");
-                            ui.selectable_value(bg, 2, "Transparent");
+                            if chip(ui, *bg == 0, "White").clicked() {
+                                *bg = 0;
+                            }
+                            if chip(ui, *bg == 1, "Secondary Color").clicked() {
+                                *bg = 1;
+                            }
+                            if chip(ui, *bg == 2, "Transparent").clicked() {
+                                *bg = 2;
+                            }
                         });
                         ui.end_row();
                     });
-                    ui.horizontal(|ui| {
-                        for (n, a, b) in [("640x480", 640, 480), ("1920x1080", 1920, 1080), ("3840x2160", 3840, 2160), ("16K", 16384, 16384)] {
-                            if ui.small_button(n).clicked() {
-                                *w = a;
-                                *h = b;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ok = ui.add(egui::Button::new("OK").min_size(Vec2::new(80.0, 0.0)).fill(ui.visuals().selection.bg_fill)).on_hover_text("Enter").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(80.0, 0.0))).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                             close = true;
                         }
-                        if ui.button("OK").clicked() {
+                        if ok {
                             let (w, h, bg) = (*w, *h, *bg);
                             act = Some(Box::new(move |app: &mut App| {
                                 let c = app.bg_color(bg);
@@ -2784,6 +2904,26 @@ impl App {
     }
 }
 
+/// Selectable option drawn as a grey button when not selected, so every choice is visible.
+fn chip(ui: &mut egui::Ui, selected: bool, text: impl Into<String>) -> egui::Response {
+    let text = text.into();
+    ui.add(if selected { egui::Button::selectable(true, text) } else { egui::Button::new(text) })
+}
+
+/// Font family for bold UI text (Ubuntu Medium next to egui's Ubuntu Light).
+fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("bold".into())
+}
+
+fn install_bold_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("ubuntu-bold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Ubuntu-M.ttf")).tweak(egui::FontTweak { y_offset_factor: -0.07, ..Default::default() })));
+    let mut fam = vec!["ubuntu-bold".to_string()];
+    fam.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(bold_family(), fam);
+    ctx.set_fonts(fonts);
+}
+
 /// Size options for pasting into the current image or a new layer.
 fn fit_choice(ui: &mut egui::Ui, fit: &mut ops::PasteFit, (w, h): (u32, u32), (cw, ch): (u32, u32)) {
     use ops::PasteFit::*;
@@ -2797,12 +2937,26 @@ fn fit_choice(ui: &mut egui::Ui, fit: &mut ops::PasteFit, (w, h): (u32, u32), (c
         let ew = cw.max(w);
         let eh = ch.max(h);
         let cut = |fits: bool| if fits { "" } else { ", overhang cut off" };
-        ui.radio_value(fit, Expand, format!("Expand the canvas to fit  ({ew} x {eh})"));
-        ui.radio_value(fit, Keep, format!("Keep the canvas size  ({cw} x {ch}, overhang cut off)"));
+        let style = ui.style().clone();
+        let rich = |parts: &[(&str, bool)]| {
+            let mut job = egui::text::LayoutJob::default();
+            for &(t, b) in parts {
+                let r = egui::RichText::new(t);
+                let r = if b { r.family(bold_family()) } else { r };
+                r.append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::Center);
+            }
+            job
+        };
+        ui.radio_value(fit, Expand, rich(&[("Expand", true), (&format!(" the canvas to fit  ({ew} x {eh})"), false)]));
+        ui.radio_value(fit, Keep, rich(&[("Keep", true), (" the canvas ", false), ("size", true), (&format!("  ({cw} x {ch}, overhang cut off)"), false)]));
         let wh = ((h as f64 * cw as f64 / w.max(1) as f64).round() as u32).max(1);
-        ui.radio_value(fit, Width, format!("Scale to the canvas width  (picture {cw} x {wh}{})", cut(wh <= ch)));
+        ui.radio_value(fit, Width, rich(&[("Scale", true), (" ", false), ("to", true), (" the ", false), ("canvas", true), (" ", false), ("width", true), (&format!("  (picture {cw} x {wh}{})", cut(wh <= ch)), false)]));
         let hw = ((w as f64 * ch as f64 / h.max(1) as f64).round() as u32).max(1);
-        ui.radio_value(fit, Height, format!("Scale to the canvas height  (picture {hw} x {ch}{})", cut(hw <= cw)));
+        ui.radio_value(fit, Height, rich(&[("Scale", true), (" ", false), ("to", true), (" the ", false), ("canvas", true), (" ", false), ("height", true), (&format!("  (picture {hw} x {ch}{})", cut(hw <= cw)), false)]));
+        let (sw, sh) = CanvasWidth.scaled_canvas((w, h), (cw, ch));
+        ui.radio_value(fit, CanvasWidth, rich(&[("Scale", true), (" the ", false), ("canvas", true), (" ", false), ("to", true), (" the ", false), ("picture", true), (" ", false), ("width", true), (&format!("  (canvas {sw} x {sh}{})", cut(h <= sh)), false)]));
+        let (sw, sh) = CanvasHeight.scaled_canvas((w, h), (cw, ch));
+        ui.radio_value(fit, CanvasHeight, rich(&[("Scale", true), (" the ", false), ("canvas", true), (" ", false), ("to", true), (" the ", false), ("picture", true), (" ", false), ("height", true), (&format!("  (canvas {sw} x {sh}{})", cut(w <= sw)), false)]));
     });
     ui.add_space(6.0);
 }

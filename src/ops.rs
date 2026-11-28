@@ -487,6 +487,45 @@ pub enum PasteFit {
     Width,
     /// Scale the pasted image to the canvas height (keeping its aspect).
     Height,
+    /// Scale the canvas (all layers) up so its width matches the pasted image.
+    CanvasWidth,
+    /// Scale the canvas (all layers) up so its height matches the pasted image.
+    CanvasHeight,
+}
+
+impl PasteFit {
+    pub const ALL: [PasteFit; 6] = [PasteFit::Expand, PasteFit::Keep, PasteFit::Width, PasteFit::Height, PasteFit::CanvasWidth, PasteFit::CanvasHeight];
+    pub fn id(self) -> &'static str {
+        match self {
+            PasteFit::Expand => "expand",
+            PasteFit::Keep => "keep",
+            PasteFit::Width => "width",
+            PasteFit::Height => "height",
+            PasteFit::CanvasWidth => "canvas_width",
+            PasteFit::CanvasHeight => "canvas_height",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<PasteFit> {
+        PasteFit::ALL.into_iter().find(|f| f.id() == s)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            PasteFit::Expand => "Expand the canvas to fit",
+            PasteFit::Keep => "Keep the canvas size",
+            PasteFit::Width => "Scale the picture to the canvas width",
+            PasteFit::Height => "Scale the picture to the canvas height",
+            PasteFit::CanvasWidth => "Scale the canvas to the picture width",
+            PasteFit::CanvasHeight => "Scale the canvas to the picture height",
+        }
+    }
+    /// Canvas size after scaling it to the picture's width / height (aspect kept).
+    pub fn scaled_canvas(self, (w, h): (u32, u32), (cw, ch): (u32, u32)) -> (u32, u32) {
+        match self {
+            PasteFit::CanvasWidth => (w, ((ch as f64 * w as f64 / cw.max(1) as f64).round() as u32).max(1)),
+            PasteFit::CanvasHeight => (((cw as f64 * h as f64 / ch.max(1) as f64).round() as u32).max(1), h),
+            _ => (cw, ch),
+        }
+    }
 }
 
 /// Resample premultiplied RGBA to a new size (Lanczos; premultiplied input
@@ -514,6 +553,20 @@ pub fn paste(doc: &mut Document, w: u32, h: u32, data: &[u8], at: (i32, i32), ne
         }
         _ => (w, h, data, at),
     };
+    if matches!(fit, PasteFit::CanvasWidth | PasteFit::CanvasHeight) {
+        let (nw, nh) = fit.scaled_canvas((w, h), (cw, ch));
+        if (nw, nh) != (cw, ch) {
+            let st = &mut doc.state;
+            for l in &mut st.layers {
+                l.surface = resample(&l.surface, nw, nh, Resample::Bilinear);
+            }
+            st.width = nw;
+            st.height = nh;
+            st.selection = Selection::default();
+            doc.view.fit_pending = true;
+        }
+    }
+    let at = if matches!(fit, PasteFit::CanvasWidth) { (0, at.1) } else if matches!(fit, PasteFit::CanvasHeight) { (at.0, 0) } else { at };
     if fit == PasteFit::Expand && (w > cw || h > ch) {
         let nw = cw.max(w);
         let nh = ch.max(h);

@@ -73,7 +73,7 @@ impl TextStyle {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TextParams {
     pub family: String,
     pub size: f32,

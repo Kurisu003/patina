@@ -1,7 +1,7 @@
 //! Pinta's tool set. Tools edit `doc.state` live and commit a history step
 //! when the gesture ends.
 
-use crate::document::Document;
+use crate::document::{Document, Layer};
 use crate::flood::fill_mask;
 use crate::raster::{PasteMode, lerp_px, map_pixels, over, paste_pixmap, paste_rgba, sel_tile, sk_color};
 use crate::selection::{CombineMode, MTile, Mask, Selection};
@@ -295,6 +295,8 @@ pub struct KeyBindings {
     pub clone_source: ModKey,
     /// Brushes: click draws a straight line from the last stroke's end.
     pub line_from_last: ModKey,
+    /// Brushes: hold together with `line_from_last` to snap that line to 45°.
+    pub line_snap: ModKey,
 }
 
 impl Default for KeyBindings {
@@ -309,13 +311,14 @@ impl Default for KeyBindings {
             sel_intersect: ModKey::Alt,
             clone_source: ModKey::Ctrl,
             line_from_last: ModKey::Shift,
+            line_snap: ModKey::Ctrl,
         }
     }
 }
 
 impl KeyBindings {
     /// (config id, label, field) for every binding, for the UI and the config file.
-    pub fn entries(&mut self) -> [(&'static str, &'static str, &mut ModKey); 9] {
+    pub fn entries(&mut self) -> [(&'static str, &'static str, &mut ModKey); 10] {
         [
             ("key_proportional", "Keep proportions while resizing", &mut self.proportional),
             ("key_resize_center", "Resize from the center (Move Selected)", &mut self.resize_center),
@@ -326,6 +329,7 @@ impl KeyBindings {
             ("key_sel_intersect", "Intersect selection", &mut self.sel_intersect),
             ("key_clone_source", "Set clone stamp source", &mut self.clone_source),
             ("key_line_from_last", "Brush: straight line from last point", &mut self.line_from_last),
+            ("key_line_snap", "Brush: snap that straight line to 45°", &mut self.line_snap),
         ]
     }
 }
@@ -392,6 +396,10 @@ struct StrokeState {
     pixel: bool,
     /// 0..1, 1 = hard edge
     hardness: f32,
+    /// Snapped line click: the rest of the stroke is shifted by how far the
+    /// snap moved the end point, so a wobble while clicking doesn't jump
+    /// back to the real cursor.
+    offset: [f32; 2],
 }
 
 impl StrokeState {
@@ -751,6 +759,18 @@ pub struct TextEdit {
     layout_lines: Vec<(f32, f32, f32)>,
     layout_carets: Vec<Vec<f32>>,
     line_height: f32,
+    /// Layer the text is drawn into.
+    layer_id: u64,
+    /// Editable text: lives on its own text layer and is kept as a
+    /// `TextObject` instead of becoming pixels.
+    editable: bool,
+    /// Text being re-edited (editable mode), to restore unchanged edits.
+    original: Option<Arc<crate::document::TextObject>>,
+    /// Re-edited text keeps its own colors until the palette changes:
+    /// (text primary, text secondary, palette primary, palette secondary).
+    colors: Option<[[u8; 4]; 4]>,
+    /// Colors of the last render.
+    used_colors: std::cell::Cell<[[u8; 4]; 2]>,
 }
 
 pub struct LineEdit {
@@ -780,6 +800,12 @@ pub struct Tools {
     pub view_layer: (u64, u64),
     wand_last: Option<WandLast>,
     pub text: Option<TextEdit>,
+    /// Text tool drag inside the text box: (press point, origin at press, moved).
+    text_drag: Option<([f32; 2], [f32; 2], bool)>,
+    /// Text tool creates editable text layers (Preferences > Text tool).
+    pub text_editable: bool,
+    /// Layers > Perspective: corner handles on the current layer.
+    pub persp: Option<crate::perspective::PerspEdit>,
     pub line: Option<LineEdit>,
     /// Hit radius for handles, in image pixels (set by the canvas each frame).
     pub pick_radius: f32,
@@ -822,6 +848,9 @@ impl Default for Tools {
             view_layer: (0, 0),
             wand_last: None,
             text: None,
+            text_drag: None,
+            text_editable: false,
+            persp: None,
             line: None,
             pick_radius: 6.0,
             text_params: crate::text::TextParams::default(),
@@ -869,6 +898,18 @@ fn constrain_square(start: [f32; 2], end: [f32; 2]) -> [f32; 2] {
     [start[0] + m * dx.signum(), start[1] + m * dy.signum()]
 }
 
+/// Project `end` onto the nearest 45° direction from `start`.
+fn snap_45(start: [f32; 2], end: [f32; 2]) -> [f32; 2] {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let step = std::f32::consts::FRAC_PI_4;
+    let a = (dy.atan2(dx) / step).round() * step;
+    let (c, s) = (a.cos(), a.sin());
+    let len = (dx * c + dy * s).max(0.0);
+    let snap = |v: f32| if v.abs() < 1e-4 { 0.0 } else { v };
+    [start[0] + len * snap(c), start[1] + len * snap(s)]
+}
+
 fn snap_angle(start: [f32; 2], end: [f32; 2]) -> [f32; 2] {
     let dx = end[0] - start[0];
     let dy = end[1] - start[1];
@@ -891,7 +932,109 @@ pub fn image_pixel(doc: &Document, x: i32, y: i32) -> [u8; 4] {
 
 impl Tools {
     pub fn is_busy(&self) -> bool {
-        !matches!(self.active, Active::None) || self.line.is_some()
+        !matches!(self.active, Active::None) || self.line.is_some() || self.persp.is_some()
+    }
+
+    /// Layers > Perspective: put corner handles on the current layer.
+    pub fn start_perspective(&mut self, doc: &mut Document) {
+        self.finish(doc);
+        let l = doc.state.layer();
+        match crate::perspective::PerspEdit::new(doc.id, l.id, &l.surface) {
+            Some(pe) => {
+                self.persp = Some(pe);
+                self.status = "Perspective: drag the corners, drag inside to move. Enter applies, Esc cancels.".into();
+            }
+            None => self.status = "Perspective: the layer is empty".into(),
+        }
+    }
+
+    /// Write the warped layer as one history step.
+    pub fn apply_perspective(&mut self, doc: &mut Document) {
+        let Some(pe) = self.persp.take() else { return };
+        self.status.clear();
+        if pe.doc_id != doc.id {
+            return;
+        }
+        if pe.is_identity() {
+            doc.revert_uncommitted();
+            return;
+        }
+        if let Some(l) = doc.state.layers.iter_mut().find(|l| l.id == pe.layer_id) {
+            l.surface = pe.render(1, None);
+            doc.commit("Layer Perspective");
+        } else {
+            doc.revert_uncommitted();
+        }
+    }
+
+    pub fn reset_perspective(&mut self, doc: &mut Document) {
+        if let Some(pe) = self.persp.as_mut() {
+            pe.reset();
+            doc.revert_uncommitted();
+        }
+    }
+
+    fn render_persp(&self, doc: &mut Document, final_quality: bool) {
+        let Some(pe) = &self.persp else { return };
+        let (block, clip) = if final_quality {
+            (1, None)
+        } else {
+            let k = if self.view_zoom < 1.0 { (1.0 / self.view_zoom).log2().floor().clamp(0.0, 3.0) as i32 } else { 0 };
+            (1 << k, self.view_rect)
+        };
+        if let Some(l) = doc.state.layers.iter_mut().find(|l| l.id == pe.layer_id) {
+            l.surface = pe.render(block, clip);
+        }
+    }
+
+    /// Pointer handling while the perspective handles are up.
+    fn persp_pointer(&mut self, doc: &mut Document, p: &Pointer, phase: u8) {
+        let r = self.pick_radius * 1.6;
+        let Some(pe) = self.persp.as_mut() else { return };
+        if pe.doc_id != doc.id {
+            return;
+        }
+        match phase {
+            0 => {
+                let hit = (0..4).min_by(|&a, &b| dist(pe.corners[a], p.pos).total_cmp(&dist(pe.corners[b], p.pos))).filter(|&i| dist(pe.corners[i], p.pos) <= r);
+                pe.drag = match hit {
+                    Some(i) => Some((i, p.pos, pe.corners)),
+                    None if crate::perspective::contains(&pe.corners, p.pos) => Some((4, p.pos, pe.corners)),
+                    None => None,
+                };
+            }
+            1 => {
+                let Some((i, start, c0)) = pe.drag else { return };
+                let d = [p.pos[0] - start[0], p.pos[1] - start[1]];
+                let mut q = c0;
+                if i == 4 {
+                    for c in q.iter_mut() {
+                        *c = [(c[0] + d[0]).round(), (c[1] + d[1]).round()];
+                    }
+                } else {
+                    q[i] = [(c0[i][0] + d[0]).round(), (c0[i][1] + d[1]).round()];
+                    if p.shift {
+                        // Shift: mirror the move on the neighbour along the
+                        // same edge for a symmetric (one-point) perspective
+                        // corners: 0 TL, 1 TR, 2 BR, 3 BL
+                        let horizontal = d[0].abs() >= d[1].abs();
+                        let j = if horizontal { i ^ 1 } else { 3 - i };
+                        let mut m = d;
+                        if horizontal { m[0] = -d[0]; m[1] = 0.0; q[i][1] = c0[i][1]; } else { m[1] = -d[1]; m[0] = 0.0; q[i][0] = c0[i][0]; }
+                        q[j] = [(c0[j][0] + m[0]).round(), (c0[j][1] + m[1]).round()];
+                    }
+                }
+                if crate::perspective::is_convex(&q) && q != pe.corners {
+                    pe.corners = q;
+                    self.render_persp(doc, false);
+                }
+            }
+            _ => {
+                if pe.drag.take().is_some() {
+                    self.render_persp(doc, true);
+                }
+            }
+        }
     }
 
     pub fn set_tool(&mut self, doc: Option<&mut Document>, t: ToolKind) {
@@ -906,6 +1049,7 @@ impl Tools {
 
     /// Commit or cancel any in-progress gesture (e.g. when switching tools).
     pub fn finish(&mut self, doc: &mut Document) {
+        self.apply_perspective(doc);
         self.commit_text(doc);
         self.commit_line(doc);
         if !matches!(self.active, Active::None) {
@@ -917,11 +1061,19 @@ impl Tools {
     pub fn cancel(&mut self, doc: &mut Document) {
         self.active = Active::None;
         self.text = None;
+        self.text_drag = None;
+        if self.persp.take().is_some() {
+            self.status.clear();
+        }
         self.line = None;
         doc.revert_uncommitted();
     }
 
     pub fn press(&mut self, doc: &mut Document, pal: &mut Palette, p: Pointer) -> ViewRequest {
+        if self.persp.is_some() {
+            self.persp_pointer(doc, &p, 0);
+            return ViewRequest::None;
+        }
         let keys = self.keys;
         let s = &self.settings;
         let (w, h) = (doc.state.width, doc.state.height);
@@ -932,7 +1084,8 @@ impl Tools {
                 let kind = match self.current {
                     ToolKind::Eraser => StrokeKind::Erase,
                     ToolKind::CloneStamp => {
-                        if p.has(keys.clone_source) {
+                        let line_click = p.has(keys.line_from_last) && keys.line_from_last != keys.clone_source && self.last_stroke_end.is_some_and(|(d, l, _)| d == doc.id && l == doc.state.layer().id);
+                        if p.has(keys.clone_source) && !line_click {
                             self.clone_source = Some((doc.state.layer().id, p.pos));
                             self.clone_offset = None;
                             self.status = format!("Clone source set at {:.0}, {:.0}", p.pos[0], p.pos[1]);
@@ -958,14 +1111,19 @@ impl Tools {
                     aa: s.antialias && !pixel,
                     pixel,
                     hardness: if pixel { 1.0 } else { (s.hardness / 100.0).clamp(0.0, 1.0) },
+                    offset: [0.0, 0.0],
                 };
                 // Shift-click: straight line from where the last stroke ended
-                let from = match self.last_stroke_end {
-                    Some((d, l, pt)) if p.has(keys.line_from_last) && d == doc.id && l == doc.state.layer().id => pt,
-                    _ => p.pos,
+                let (from, to) = match self.last_stroke_end {
+                    Some((d, l, pt)) if p.has(keys.line_from_last) && d == doc.id && l == doc.state.layer().id => {
+                        // with the snap key also held: 0°, 45°, 90°, ...
+                        (pt, if p.has(keys.line_snap) && keys.line_snap != keys.line_from_last { snap_45(pt, p.pos) } else { p.pos })
+                    }
+                    _ => (p.pos, p.pos),
                 };
-                st.segment(doc, from, p.pos);
-                st.last = p.pos;
+                st.segment(doc, from, to);
+                st.last = to;
+                st.offset = [to[0] - p.pos[0], to[1] - p.pos[1]];
                 self.active = Active::Stroke(st);
             }
             ToolKind::LineCurve => {
@@ -1146,14 +1304,32 @@ impl Tools {
             ToolKind::Text => {
                 if let Some(te) = &self.text {
                     if te.bounds.inflate(4).contains(p.pos[0] as i32, p.pos[1] as i32) {
-                        // click inside the text being edited: move the caret
+                        // click inside the text being edited: move the caret,
+                        // dragging moves the whole text
                         let caret = te.caret_at(p.pos);
+                        self.text_drag = Some((p.pos, te.origin, false));
                         self.text.as_mut().unwrap().caret = caret;
                         return ViewRequest::None;
                     }
                     self.commit_text(doc);
                 }
-                let base = doc.state.layer().surface.clone();
+                if self.text_editable {
+                    if let Some(i) = text_layer_at(doc, p.pos) {
+                        self.reopen_text(doc, pal, i, p.pos);
+                        return ViewRequest::None;
+                    }
+                }
+                let editable = self.text_editable;
+                let base = if editable {
+                    // new text layer above the current one
+                    let st = &mut doc.state;
+                    let l = Layer::new("Text", Surface::new(st.width, st.height));
+                    st.layers.insert(st.current + 1, l);
+                    st.current += 1;
+                    st.layer().surface.clone()
+                } else {
+                    doc.state.layer().surface.clone()
+                };
                 self.text = Some(TextEdit {
                     origin: [p.pos[0].round(), p.pos[1].round()],
                     text: String::new(),
@@ -1163,6 +1339,11 @@ impl Tools {
                     layout_lines: vec![],
                     layout_carets: vec![vec![0.0]],
                     line_height: self.text_params.size * 1.2,
+                    layer_id: doc.state.layer().id,
+                    editable,
+                    original: None,
+                    colors: None,
+                    used_colors: Default::default(),
                 });
                 self.render_text(doc, pal);
             }
@@ -1177,11 +1358,25 @@ impl Tools {
         let current = self.current;
         let mut req = ViewRequest::None;
         let mut pick = false;
+        if self.persp.is_some() {
+            self.persp_pointer(doc, &p, 1);
+            return req;
+        }
+        if let (Some((start, o, moved)), Some(te)) = (self.text_drag.as_mut(), self.text.as_mut()) {
+            let d = [p.pos[0] - start[0], p.pos[1] - start[1]];
+            if *moved || d[0].abs() + d[1].abs() > 3.0 {
+                *moved = true;
+                te.origin = [(o[0] + d[0]).round(), (o[1] + d[1]).round()];
+                self.render_text(doc, pal);
+            }
+            return req;
+        }
         match &mut self.active {
             Active::None => {}
             Active::Stroke(st) => {
                 let a = st.last;
-                st.segment(doc, a, p.pos);
+                let b = [p.pos[0] + st.offset[0], p.pos[1] + st.offset[1]];
+                st.segment(doc, a, b);
             }
             Active::Shape(sh) => {
                 let held = if current == ToolKind::LineCurve { p.has(keys.snap) } else { p.has(keys.square) };
@@ -1338,6 +1533,11 @@ impl Tools {
     }
 
     pub fn release(&mut self, doc: &mut Document, pal: &mut Palette, p: Pointer) -> ViewRequest {
+        self.text_drag = None;
+        if self.persp.is_some() {
+            self.persp_pointer(doc, &p, 2);
+            return ViewRequest::None;
+        }
         let active = std::mem::replace(&mut self.active, Active::None);
         let mut req = ViewRequest::None;
         match active {
@@ -1526,6 +1726,20 @@ impl Tools {
                 painter.rect_stroke(r, 1.0, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
             }
         }
+        if let Some(pe) = &self.persp {
+            let pts: Vec<egui::Pos2> = pe.corners.iter().map(|c| to_screen(*c)).collect();
+            for i in 0..4 {
+                let seg = [pts[i], pts[(i + 1) % 4]];
+                painter.line_segment(seg, Stroke::new(3.0, Color32::from_black_alpha(150)));
+                painter.line_segment(seg, Stroke::new(1.0, Color32::from_white_alpha(230)));
+            }
+            for (i, q) in pts.iter().enumerate() {
+                let r = egui::Rect::from_center_size(*q, egui::vec2(11.0, 11.0));
+                let active = pe.drag.is_some_and(|d| d.0 == i);
+                painter.rect_filled(r, 1.0, if active { Color32::from_rgb(30, 90, 220) } else { Color32::WHITE });
+                painter.rect_stroke(r, 1.0, Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
+            }
+        }
         if let Some(te) = &self.text {
             let b = te.bounds;
             let r = egui::Rect::from_two_pos(to_screen([b.x as f32 - 2.0, b.y as f32 - 2.0]), to_screen([(b.right() + 2) as f32, (b.bottom() + 2) as f32]));
@@ -1541,16 +1755,18 @@ impl Tools {
         if let Some(h) = self.hover {
             let c = to_screen(h);
             // Shift-click line preview for brushes
-            let k = self.keys.line_from_last;
-            let held = match k {
+            let is_held = |k: ModKey| match k {
                 ModKey::Shift => self.held.0,
                 ModKey::Ctrl => self.held.1,
                 ModKey::Alt => self.held.2,
             };
+            let held = is_held(self.keys.line_from_last);
+            let snap = is_held(self.keys.line_snap) && self.keys.line_snap != self.keys.line_from_last;
             if held && matches!(self.active, Active::None) && matches!(self.current, ToolKind::Paintbrush | ToolKind::Pencil | ToolKind::Eraser | ToolKind::CloneStamp | ToolKind::Recolor) {
                 if let Some((d, l, from)) = self.last_stroke_end {
                     if (d, l) == self.view_layer {
                         let a = to_screen(from);
+                        let c = if snap { to_screen(snap_45(from, h)) } else { c };
                         painter.line_segment([a, c], Stroke::new(3.0, Color32::from_black_alpha(120)));
                         painter.line_segment([a, c], Stroke::new(1.0, Color32::from_white_alpha(220)));
                     }
@@ -1971,6 +2187,35 @@ fn bilinear1(src: &[u8], w: i32, h: i32, fu: f32, fv: f32) -> u8 {
     ((top * (256 - wy) + bot * wy + 32768) >> 16) as u8
 }
 
+/// Layer name for a text layer: its first line, shortened.
+fn text_layer_name(t: &str) -> String {
+    let line = t.trim().lines().next().unwrap_or("").trim();
+    let mut n: String = line.chars().take(24).collect();
+    if line.chars().count() > 24 {
+        n.push('…');
+    }
+    if n.is_empty() { "Text".into() } else { n }
+}
+
+/// Topmost visible editable text layer whose text box contains `pos`
+/// (the current layer wins when several overlap).
+fn text_layer_at(doc: &Document, pos: [f32; 2]) -> Option<usize> {
+    let hit = |l: &Layer| {
+        let Some(t) = l.editable_text() else { return false };
+        if l.hidden {
+            return false;
+        }
+        let (lay, _) = crate::text::layout_and_path(&t.text, &t.params);
+        let r = IRect::new(t.origin[0] as i32, t.origin[1] as i32, lay.width.ceil().max(1.0) as i32, lay.height.ceil() as i32).inflate(4);
+        r.contains(pos[0] as i32, pos[1] as i32)
+    };
+    let st = &doc.state;
+    if hit(&st.layers[st.current]) {
+        return Some(st.current);
+    }
+    (0..st.layers.len()).rev().find(|&i| hit(&st.layers[i]))
+}
+
 impl TextEdit {
     fn caret_line_col(&self) -> (usize, usize) {
         let mut line = 0;
@@ -2026,14 +2271,82 @@ impl Tools {
     }
 
     pub fn commit_text(&mut self, doc: &mut Document) {
-        if let Some(te) = self.text.take() {
+        self.text_drag = None;
+        let Some(te) = self.text.take() else { return };
+        if !te.editable {
             if te.text.trim().is_empty() {
                 doc.state.layer_mut().surface = te.base;
                 doc.revert_uncommitted();
             } else {
                 doc.commit("Text");
             }
+            return;
         }
+        let Some(i) = doc.state.layers.iter().position(|l| l.id == te.layer_id) else {
+            doc.revert_uncommitted();
+            return;
+        };
+        if te.text.trim().is_empty() {
+            if te.original.is_some() && doc.state.layers.len() > 1 {
+                // all words deleted from an existing text layer: drop it
+                doc.state.layers.remove(i);
+                doc.state.current = doc.state.current.min(doc.state.layers.len() - 1);
+                doc.commit("Delete Text");
+            } else {
+                doc.revert_uncommitted();
+            }
+            return;
+        }
+        let [primary, secondary] = te.used_colors.get();
+        let obj = crate::document::TextObject {
+            text: te.text.clone(),
+            params: self.text_params.clone(),
+            origin: te.origin,
+            primary,
+            secondary,
+            rendered: Arc::downgrade(&doc.state.layers[i].surface.tiles),
+        };
+        if let Some(o) = &te.original {
+            if o.text == obj.text && o.params == obj.params && o.origin == obj.origin && o.primary == obj.primary && o.secondary == obj.secondary {
+                doc.revert_uncommitted();
+                return;
+            }
+        }
+        let l = &mut doc.state.layers[i];
+        let old_auto = te.original.as_ref().map_or_else(|| "Text".to_string(), |o| text_layer_name(&o.text));
+        if l.name == old_auto || l.name == "Text" {
+            l.name = text_layer_name(&obj.text);
+        }
+        l.text = Some(Arc::new(obj));
+        doc.commit(if te.original.is_some() { "Edit Text" } else { "Text" });
+    }
+
+    /// Open an editable text layer for editing again.
+    fn reopen_text(&mut self, doc: &mut Document, pal: &Palette, i: usize, at: [f32; 2]) {
+        let l = &doc.state.layers[i];
+        let Some(obj) = l.editable_text() else { return };
+        let obj = Arc::new(obj.clone());
+        self.text_params = obj.params.clone();
+        doc.state.current = i;
+        let base = Surface::new(doc.state.width, doc.state.height);
+        self.text = Some(TextEdit {
+            origin: obj.origin,
+            text: obj.text.clone(),
+            caret: obj.text.chars().count(),
+            base,
+            bounds: IRect::new(obj.origin[0] as i32, obj.origin[1] as i32, 1, obj.params.size as i32),
+            layout_lines: vec![],
+            layout_carets: vec![vec![0.0]],
+            line_height: obj.params.size * 1.2,
+            layer_id: l.id,
+            editable: true,
+            colors: Some([obj.primary, obj.secondary, pal.primary, pal.secondary]),
+            original: Some(obj),
+            used_colors: Default::default(),
+        });
+        self.render_text(doc, pal);
+        let te = self.text.as_mut().unwrap();
+        te.caret = te.caret_at(at);
     }
 
     pub fn text_key(&mut self, doc: &mut Document, pal: &Palette, k: TextKey) {
@@ -2095,15 +2408,25 @@ impl Tools {
         te.layout_carets = layout.carets.clone();
         te.line_height = layout.line_height;
         te.bounds = IRect::new(te.origin[0] as i32, te.origin[1] as i32, layout.width.ceil().max(1.0) as i32, layout.height.ceil() as i32);
-        let sel = doc.state.selection.clone();
+        // editable text ignores the selection so re-rendering stays exact
+        let sel = if te.editable { Selection::default() } else { doc.state.selection.clone() };
+        let (primary, secondary) = match te.colors {
+            // keep the text's own colors unless the palette was changed
+            Some([tp, ts, pp, ps]) => (if pal.primary != pp { pal.primary } else { tp }, if pal.secondary != ps { pal.secondary } else { ts }),
+            None => (pal.primary, pal.secondary),
+        };
+        te.used_colors.set([primary, secondary]);
         let mut target = te.base.clone();
         if !te.text.is_empty() {
-            if let Some((pm, off, _)) = crate::text::render(&te.text, &params, pal.primary, pal.secondary) {
+            if let Some((pm, off, _)) = crate::text::render(&te.text, &params, primary, secondary) {
                 let at = (te.origin[0] as i32 + off.0, te.origin[1] as i32 + off.1);
                 paste_pixmap(&mut target, &te.base, &pm, at, &sel, PasteMode::Over);
             }
         }
-        doc.state.layer_mut().surface = target;
+        match doc.state.layers.iter_mut().find(|l| l.id == te.layer_id) {
+            Some(l) => l.surface = target,
+            None => self.text = None,
+        }
     }
 }
 
@@ -2260,5 +2583,19 @@ impl Tools {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_45_directions() {
+        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3;
+        assert!(close(snap_45([0.0, 0.0], [100.0, 7.0]), [100.0, 0.0]));
+        assert!(close(snap_45([0.0, 0.0], [-3.0, 50.0]), [0.0, 50.0]));
+        assert!(close(snap_45([10.0, 10.0], [60.0, 52.0]), [56.0, 56.0]));
+        assert!(close(snap_45([0.0, 0.0], [-40.0, -44.0]), [-42.0, -42.0]));
     }
 }

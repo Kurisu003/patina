@@ -10,6 +10,7 @@ mod flood;
 mod gpu;
 mod io;
 mod ops;
+mod perspective;
 mod raster;
 mod selection;
 mod script;
